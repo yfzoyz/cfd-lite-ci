@@ -1,0 +1,401 @@
+# 公开 CI 仓：只放 workflow。源码在私有仓 yfzoyz/cfd-lite，
+# 用 Secret CFD_LITE_PAT（fine-grained PAT，Contents 只读 cfd-lite）checkout。
+# 日志公开：测试隧道变量从源码仓 .ci/test-tunnel.env 读取并先 add-mask，绝不打印。
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "cfd-lite 私有仓 ref（分支/commit）"
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  cli-musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            artifact: cfd-lite-x86_64-musl
+          - target: aarch64-unknown-linux-musl
+            artifact: cfd-lite-aarch64-musl
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yfzoyz/cfd-lite
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CFD_LITE_PAT }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: install cross C toolchain (ring 需要)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools gcc-aarch64-linux-gnu
+      - name: build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --bin cfd-lite || \
+          cargo build --release --target ${{ matrix.target }} --bin cfd-lite
+          BIN=target/${{ matrix.target }}/release/cfd-lite
+          ls -l "$BIN"
+          file "$BIN"
+          echo "size_bytes: $(stat -c%s "$BIN")"
+          mkdir -p dist && cp "$BIN" dist/cfd-lite && cp Cargo.lock dist/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
+
+  so-gnu:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yfzoyz/cfd-lite
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CFD_LITE_PAT }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: so-gnu
+      - name: build cdylib
+        run: |
+          cargo build --release --locked --lib || cargo build --release --lib
+          SO=target/release/libcfd_lite.so
+          ls -l "$SO"
+          echo "size_bytes: $(stat -c%s "$SO")"
+          echo "--- ldd ---"; ldd "$SO" || true
+          echo "--- exports ---"; nm -D "$SO" | grep ' T ' || true
+          echo "--- max GLIBC ---"
+          objdump -T "$SO" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1 || true
+          mkdir -p dist && cp "$SO" dist/ && cp Cargo.lock dist/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcfd_lite-so
+          path: dist/
+
+  smoke:
+    needs: [cli-musl, so-gnu]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yfzoyz/cfd-lite
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CFD_LITE_PAT }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: libcfd_lite-so
+          path: dist-so
+      - uses: actions/download-artifact@v4
+        with:
+          name: cfd-lite-x86_64-musl
+          path: dist-cli
+      - name: smoke .so (ctypes quick 隧道)
+        run: python3 tests/smoke.py so dist-so/libcfd_lite.so
+      - name: smoke CLI (musl quick 隧道)
+        run: |
+          chmod +x dist-cli/cfd-lite
+          python3 tests/smoke.py cli dist-cli/cfd-lite
+      - name: smoke CLI h2 edge (musl quick 隧道, transport=h2)
+        env:
+          SMOKE_TRANSPORT: "2"
+        run: python3 tests/smoke.py cli dist-cli/cfd-lite
+
+  named-test:
+    # 固定隧道实测：手动触发 + 源码仓 .ci/test-tunnel.env 已填才真跑，缺了自动跳过。
+    # （测试隧道 ingress 指向 localhost:9527，nezha 实测 nginx 监听 9527 对齐）
+    # 内容：.so 固定隧道 HTTP/WS 冒烟 + 真 dashboard/agent gRPC 走固定隧道。
+    if: github.event_name == 'workflow_dispatch'
+    needs: [cli-musl, so-gnu]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yfzoyz/cfd-lite
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CFD_LITE_PAT }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: libcfd_lite-so
+          path: dist-so
+      - uses: actions/download-artifact@v4
+        with:
+          name: cfd-lite-x86_64-musl
+          path: dist-cli
+      - name: docker check (nginx:alpine 同生产)
+        run: docker version --format '{{.Server.Version}}'
+      - name: load test tunnel vars from .ci/test-tunnel.env (masked)
+        run: |
+          if [ -f .ci/test-tunnel.env ]; then
+            while IFS='=' read -r k v || [ -n "$k" ]; do
+              case "$k" in
+                CF_TEST_TUNNEL_TOKEN|CF_TEST_TUNNEL_HOST)
+                  v=$(printf %s "$v" | tr -d '\r')
+                  if [ -n "$v" ] && [ "$v" != "REPLACE_ME" ]; then
+                    echo "::add-mask::$v"
+                    echo "$k=$v" >> "$GITHUB_ENV"
+                  fi
+                  ;;
+              esac
+            done < .ci/test-tunnel.env
+          fi
+          echo "test tunnel vars loaded (values masked)"
+      - name: named tunnel smoke + nezha grpc (有 Secret 才真跑)
+        run: |
+          if [ -z "$CF_TEST_TUNNEL_TOKEN" ] || [ -z "$CF_TEST_TUNNEL_HOST" ]; then
+            echo "named-test skipped: test tunnel vars not set"
+            exit 0
+          fi
+          echo "named-test running for real (vars present)"
+          python3 tests/smoke.py named dist-so/libcfd_lite.so
+          python3 tests/nezha_grpc.py dist-cli/cfd-lite named
+
+  nezha-grpc:
+    # 真 Nezha dashboard v2.2.10 + nginx h2c 分流 + quick 隧道 + 真 agent
+    # 连 <quick>:443 --tls，验 gRPC trailers/长流、面板 200、WS、RSS。
+    # 日志不打印 quick URL/主机名/secret。
+    needs: [cli-musl]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yfzoyz/cfd-lite
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CFD_LITE_PAT }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: cfd-lite-x86_64-musl
+          path: dist-cli
+      - name: docker check (nginx:alpine 同生产)
+        run: docker version --format '{{.Server.Version}}'
+      - name: nezha grpc e2e (dashboard + nginx h2c + quick + agent)
+        run: python3 tests/nezha_grpc.py dist-cli/cfd-lite
+
+  bot-so:
+    # 兼容 bot-*.so（StartCloudflared ABI，drop-in 替换上游 Go 版）。
+    # zig cc 压 glibc 下限到 2.17（旧资产 2.3.2；PHP 共享主机兼容），
+    # freebsd 交叉编译尽力而为，失败不阻塞（资产冻结旧版）。
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu.2.17
+            rust_target: x86_64-unknown-linux-gnu
+            optional: false
+          - arch: amd64-musl
+            target: x86_64-unknown-linux-musl
+            rust_target: x86_64-unknown-linux-musl
+            optional: false
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu.2.17
+            rust_target: aarch64-unknown-linux-gnu
+            optional: false
+          - arch: freebsd
+            target: x86_64-unknown-freebsd
+            rust_target: x86_64-unknown-freebsd
+            optional: true
+    runs-on: ubuntu-22.04
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yfzoyz/cfd-lite
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CFD_LITE_PAT }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bot-${{ matrix.arch }}
+      - name: install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked || cargo install cargo-zigbuild
+      - name: install musl-tools (amd64-musl, ring 需要)
+        if: matrix.arch == 'amd64-musl'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools patchelf
+      - name: freebsd sysroot (ring 需要 libc 头文件)
+        if: matrix.arch == 'freebsd'
+        run: |
+          mkdir -p /tmp/fbsd-sysroot
+          curl -fsSL https://archive.freebsd.org/old-releases/amd64/14.3-RELEASE/base.txz -o /tmp/base.txz
+          tar -xJf /tmp/base.txz -C /tmp/fbsd-sysroot ./usr/include ./lib ./usr/lib
+          ls /tmp/fbsd-sysroot/usr/include/assert.h
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+          cat > /tmp/fbsd-cc <<'SHEOF'
+          #!/bin/sh
+          exec clang --target=x86_64-unknown-freebsd --sysroot=/tmp/fbsd-sysroot -fuse-ld=lld -L/tmp/fbsd-sysroot/usr/lib -L/tmp/fbsd-sysroot/lib "$@"
+          SHEOF
+          chmod +x /tmp/fbsd-cc
+      - name: build bot-${{ matrix.arch }}.so
+        env:
+          CC_x86_64_unknown_freebsd: /tmp/fbsd-cc
+          CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER: /tmp/fbsd-cc
+          C_INCLUDE_PATH: /tmp/fbsd-sysroot/usr/include
+        run: |
+          if [ "${{ matrix.arch }}" = "amd64-musl" ]; then
+            # Alpine/musl 变体：动态链 musl libc，旧 glibc 版不动。
+            # 必须 zig cc 当 linker：系统 cc 会误链 glibc；musl-gcc 又缺 rustc
+            # 硬传的 -lgcc_s（且 python:alpine 运行时也没有 libgcc_s.so.1），
+            # zig 自带 musl + compiler-rt unwind，无 libgcc_s 依赖。
+            # 静态 musl cdylib 不用：rustc 直接 dropping cdylib（+crt-static），
+            # 且双 libc/TLS/environ 风险，见 README。
+            RUSTFLAGS="-C target-feature=-crt-static" \
+              cargo zigbuild --release --locked --lib --target ${{ matrix.target }} || \
+            RUSTFLAGS="-C target-feature=-crt-static" \
+              cargo zigbuild --release --lib --target ${{ matrix.target }}
+          elif [ "${{ matrix.arch }}" = "freebsd" ]; then
+            cargo build --release --locked --lib --target ${{ matrix.target }} || \
+            cargo build --release --lib --target ${{ matrix.target }}
+          else
+            cargo zigbuild --release --locked --lib --target ${{ matrix.target }} || \
+            cargo zigbuild --release --lib --target ${{ matrix.target }}
+          fi
+          SO=$(find target -name libcfd_lite.so -path '*release*' | head -1)
+          echo "built: $SO"
+          mkdir -p dist && cp "$SO" dist/bot-${{ matrix.arch }}.so
+          if [ "${{ matrix.arch }}" = "amd64-musl" ]; then
+            # zig 写 DT_NEEDED=libc.so，改成 Alpine 规范名，避免依赖 loader 别名
+            patchelf --replace-needed libc.so libc.musl-x86_64.so.1 dist/bot-amd64-musl.so
+          fi
+          ls -l dist/
+          file dist/bot-${{ matrix.arch }}.so
+          echo "size_bytes: $(stat -c%s dist/bot-${{ matrix.arch }}.so)"
+          echo "--- exports ---"
+          nm -D dist/bot-${{ matrix.arch }}.so | grep -E ' T (StartCloudflared|StopCloudflared|cfd_lite_)' || true
+          echo "--- NEEDED ---"
+          readelf -d dist/bot-${{ matrix.arch }}.so | grep NEEDED || echo "(no NEEDED)"
+          echo "--- max GLIBC ---"
+          objdump -T dist/bot-${{ matrix.arch }}.so 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1 || echo "n/a"
+          sha256sum dist/bot-${{ matrix.arch }}.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bot-${{ matrix.arch }}
+          path: dist/
+
+  compat-test:
+    # StartCloudflared 兼容入口真隧道实测（手动触发 + .ci/test-tunnel.env 已填才真跑）。
+    # 阶段1 远程 ingress 跟随，阶段2 CFD_LITE_ORIGIN 固定源站。
+    if: github.event_name == 'workflow_dispatch'
+    needs: [bot-so]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yfzoyz/cfd-lite
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CFD_LITE_PAT }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bot-amd64
+          path: dist-bot
+      - uses: actions/download-artifact@v4
+        with:
+          name: bot-amd64-musl
+          path: dist-bot-musl
+      - name: load test tunnel vars from .ci/test-tunnel.env (masked)
+        run: |
+          if [ -f .ci/test-tunnel.env ]; then
+            while IFS='=' read -r k v || [ -n "$k" ]; do
+              case "$k" in
+                CF_TEST_TUNNEL_TOKEN|CF_TEST_TUNNEL_HOST)
+                  v=$(printf %s "$v" | tr -d '\r')
+                  if [ -n "$v" ] && [ "$v" != "REPLACE_ME" ]; then
+                    echo "::add-mask::$v"
+                    echo "$k=$v" >> "$GITHUB_ENV"
+                  fi
+                  ;;
+              esac
+            done < .ci/test-tunnel.env
+          fi
+          echo "test tunnel vars loaded (values masked)"
+      - name: compat StartCloudflared (有 Secret 才真跑)
+        run: |
+          if [ -z "$CF_TEST_TUNNEL_TOKEN" ] || [ -z "$CF_TEST_TUNNEL_HOST" ]; then
+            echo "compat-test skipped: test tunnel vars not set"
+            exit 0
+          fi
+          echo "compat-test running for real (vars present)"
+          echo "=== glibc bot-amd64.so on ubuntu host ==="
+          python3 tests/compat_bot.py dist-bot/bot-amd64.so
+          echo "=== musl bot-amd64-musl.so in alpine container ==="
+          docker pull -q python:3.12-alpine
+          docker run --rm -e CF_TEST_TUNNEL_TOKEN -e CF_TEST_TUNNEL_HOST \
+            -v "$PWD:/w" -w /w python:3.12-alpine \
+            python3 tests/compat_bot.py dist-bot-musl/bot-amd64-musl.so
+
+
+  bot-host-test:
+    # 双宿主回归：glibc 版在 Debian(slim) 加载+quick 隧道 HTTP/WS，
+    # musl 版在 Alpine 加载+quick 隧道 HTTP/WS。旧 glibc 资产不动。
+    needs: [bot-so]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yfzoyz/cfd-lite
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CFD_LITE_PAT }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bot-amd64
+          path: dist-bot
+      - uses: actions/download-artifact@v4
+        with:
+          name: bot-amd64-musl
+          path: dist-bot-musl
+      - name: ELF check (NEEDED / exports)
+        run: |
+          for so in dist-bot/bot-amd64.so dist-bot-musl/bot-amd64-musl.so; do
+            echo "=== $so ==="
+            ls -l "$so"; file "$so"; sha256sum "$so"
+            readelf -d "$so" | grep NEEDED || echo "(no NEEDED)"
+            nm -D "$so" | grep ' T ' | awk '{print $3}' | sort
+          done
+          # 两版导出符号必须一致
+          nm -D dist-bot/bot-amd64.so | grep ' T ' | awk '{print $3}' | sort > /tmp/exp-gnu.txt
+          nm -D dist-bot-musl/bot-amd64-musl.so | grep ' T ' | awk '{print $3}' | sort > /tmp/exp-musl.txt
+          diff /tmp/exp-gnu.txt /tmp/exp-musl.txt && echo "exports identical"
+          # musl 版必须动态链 musl libc、不得链 glibc
+          readelf -d dist-bot-musl/bot-amd64-musl.so | grep -q 'libc.musl' && echo "musl NEEDED ok"
+          ! readelf -d dist-bot-musl/bot-amd64-musl.so | grep -q 'libc.so.6' && echo "no glibc NEEDED ok"
+      - name: docker images
+        run: |
+          docker pull -q python:3.12-alpine
+          docker pull -q python:3.12-slim
+          docker run --rm python:3.12-alpine sh -c 'head -2 /etc/os-release; python3 --version'
+          docker run --rm python:3.12-slim sh -c 'head -2 /etc/os-release; python3 --version; ldd --version | head -1'
+      - name: "plain alpine: musl loader resolves deps"
+        run: |
+          docker pull -q alpine:3.21
+          docker run --rm -v "$PWD:/w" -w /w alpine:3.21 sh -c 'ls -l /lib/libc* /lib/ld-musl* 2>/dev/null; /lib/ld-musl-x86_64.so.1 --list dist-bot-musl/bot-amd64-musl.so'
+      - name: "alpine: load musl so"
+        run: docker run --rm -v "$PWD:/w" -w /w python:3.12-alpine python3 tests/load_check.py dist-bot-musl/bot-amd64-musl.so
+      - name: "alpine: quick tunnel smoke musl so"
+        run: docker run --rm -v "$PWD:/w" -w /w python:3.12-alpine python3 tests/smoke.py so dist-bot-musl/bot-amd64-musl.so
+      - name: "debian: load glibc so"
+        run: docker run --rm -v "$PWD:/w" -w /w python:3.12-slim python3 tests/load_check.py dist-bot/bot-amd64.so
+      - name: "debian: quick tunnel smoke glibc so"
+        run: docker run --rm -v "$PWD:/w" -w /w python:3.12-slim python3 tests/smoke.py so dist-bot/bot-amd64.so
